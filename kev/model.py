@@ -9,6 +9,11 @@ from transformers.cache_utils import LinearAttentionCacheLayerMixin
 # Reuse existing rarely-used Qwen special tokens as delimiters (state, q, opt, /opt, decide) so no
 # embedding rows need to be added/trained; LoRA adapts their meaning.
 SPECIAL = ["<|fim_prefix|>", "<|fim_middle|>", "<|box_start|>", "<|box_end|>", "<|fim_suffix|>"]
+# Llama 3 has none of those. <state> is always token 0, BOS's place, so it is <|begin_of_text|>; the other four are reserved
+# tokens whose base embedding rows are untrained (DecisionModel seeds them from LLAMA_SEED words)
+LLAMA_SPECIAL = ["<|begin_of_text|>", *(f"<|reserved_special_token_{i}|>" for i in range(11, 15))]
+LLAMA_SEED = {"<|reserved_special_token_11|>": " question", "<|reserved_special_token_12|>": " option",
+              "<|reserved_special_token_13|>": " end", "<|reserved_special_token_14|>": " answer"}
 # training context: state tokens, tokens per question branch, and the whole packed record. Frozen suites are admitted with
 # this rule (kev.suite) and training applies it to records built on the fly, so train and eval see the same population.
 MAX_STATE, MAX_BRANCH, MAX_PACKED = 384, 1024, 2048
@@ -66,6 +71,14 @@ def pad_id(tok):
     return tok.pad_token_id if tok.pad_token_id is not None else 0
 
 
+def special_ids(tok):
+    """The ids of the delimiter set (state, q, opt, /opt, decide) this tokenizer has: SPECIAL, else LLAMA_SPECIAL."""
+    for names in (SPECIAL, LLAMA_SPECIAL):
+        ids = [tok.convert_tokens_to_ids(t) for t in names]
+        if None not in ids: return ids
+    raise ValueError(f"no delimiter set for tokenizer {tok.name_or_path}")
+
+
 def is_hybrid(config):
     """Whether a (text) config has Gated DeltaNet layers (Qwen3.5). Such backbones cannot honour the block-causal mask and
     run the row form; on Apple Silicon they are what the MLX backend is for."""
@@ -101,9 +114,9 @@ def encode(tok, rec, max_state=MAX_STATE, max_branch=MAX_BRANCH, strict=False, o
     state_tokens = user_tokens(tok, rec["state"])
     if strict and len(state_tokens) + 1 > max_state:
         raise ContextOverflow(f"state exceeds {max_state} tokens: {len(state_tokens) + 1}", state_tokens=len(state_tokens) + 1, max_state=max_state)
-    S = [tok.convert_tokens_to_ids(SPECIAL[0])] + state_tokens[: max_state - 1]
+    s_id, q_id, o_id, c_id, d_id = special_ids(tok)
+    S = [s_id] + state_tokens[: max_state - 1]
     ids, seg, pos, opt = list(S), [0] * len(S), list(range(len(S))), [OPT_NONE] * len(S)
-    q_id, o_id, c_id, d_id = (tok.convert_tokens_to_ids(t) for t in SPECIAL[1:])
     decide_idx, opt_idx = [], []
     for k, q in enumerate(rec["questions"], start=1):
         instr = [q_id] + user_tokens(tok, q["instr"])
@@ -256,6 +269,7 @@ class DecisionModel(nn.Module):
         if direct_load: load["device_map"] = {"": torch.cuda.current_device() if device == "cuda" else device}   # "cuda": under torchrun, this rank's GPU
         self.lm = AutoModel.from_pretrained(weights, **load) if weights else AutoModelForCausalLM.from_pretrained(name, revision=revision, **load).model
         self.pad_id = pad_id(tok)
+        if not weights and special_ids(tok) == tok.convert_tokens_to_ids(LLAMA_SPECIAL): self._seed_delimiters(tok)
         # hybrid backbones (Qwen3.5: Gated DeltaNet layers, recurrent) cannot honour the block-causal mask, so every
         # question runs as its own causal row continuing from the state (rows_of). Attention-only backbones keep the
         # packed form; the two agree to fp32 noise (tests/test_model.py::test_rows_match_packed).
@@ -264,7 +278,7 @@ class DecisionModel(nn.Module):
         self.option_isolation = option_isolation
         if lora:
             from peft import LoraConfig, get_peft_model
-            extra = {"trainable_token_indices": {"embed_tokens": [tok.convert_tokens_to_ids(t) for t in SPECIAL]}} if special_embeddings else {}
+            extra = {"trainable_token_indices": {"embed_tokens": special_ids(tok)}} if special_embeddings else {}
             targets = {"all": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
                        "dense": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],   # "all" minus the DeltaNet projections on hybrids (retention ablation)
                        "attn": ["q_proj", "k_proj", "v_proj", "o_proj"], "qv": ["q_proj", "v_proj"]}[lora_targets]
@@ -276,6 +290,15 @@ class DecisionModel(nn.Module):
         self.head = PointerHead(self.lm.config.hidden_size, dp=head_dim)
         self.device = device
         self.to(device)
+
+    @torch.no_grad()
+    def _seed_delimiters(self, tok):
+        """Llama 3's reserved rows are ~0, so <q> <opt> </opt> <decide> would enter the backbone as the same vector. Each
+        starts as the mean embedding of a distinct word instead, at load as at training, so a checkpoint trained without
+        --special_embeddings sees the rows it trained with."""
+        emb = self.lm.get_input_embeddings().weight
+        for name, word in LLAMA_SEED.items():
+            emb[tok.convert_tokens_to_ids(name)] = emb[user_tokens(tok, word)].mean(0)
 
     backend = "torch"           # kev.mlx_model.MLXDecisionModel is the other implementation of this scoring interface
     graphs = None               # kev.cuda_graphs.CudaGraphs for the serving passes of a hybrid backbone on CUDA (LoadOptions.cuda_graphs)

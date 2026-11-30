@@ -9,6 +9,7 @@ import os
 import pytest
 
 SMOKE = "runs/smoke-hl/00-trial-0/checkpoint"
+LLAMA = os.environ.get("KEV_LLAMA_BASE", "meta-llama/Llama-3.2-1B")   # gated; an ungated mirror of the same weights works too
 KEV_08B = "jaredpalmer/kev-0.8b@9a45d25eb2ab761841196625383fa1dff0e56c1e"   # pinned (round 15): the bf16 bars below are per checkpoint
 
 
@@ -112,12 +113,14 @@ def test_train_path_drops_records_that_exceed_the_context():
     long = {**short, "state": "word " * 600}
     assert fits(materialize(short), tok) and not fits(materialize(long), tok)
 
-def test_rows_match_packed():
+@pytest.mark.parametrize("base", ["Qwen/Qwen2.5-0.5B", LLAMA])
+def test_rows_match_packed(base):
     """The row form (state + one branch per causal row) must reproduce the packed block-causal form on an attention-only
     backbone: each row holds exactly the tokens its question may attend to, at the same positions."""
     import torch
     from kev.model import DecisionModel, load_tokenizer, rows_of
-    tok = load_tokenizer("Qwen/Qwen2.5-0.5B"); m = DecisionModel("Qwen/Qwen2.5-0.5B", tok, "cpu").eval()
+    device = os.environ.get("KEV_TEST_DEVICE", "cpu")   # cuda: the packed mask through SDPA
+    tok = load_tokenizer(base); m = DecisionModel(base, tok, device).eval()
     rec = {"state": "Order 4411 arrived two weeks late and the box was crushed. Two charges appear on the card.",
            "questions": [{"instr": "Is there a billing problem?", "options": ["yes", "no"], "label": 0},
                          {"instr": "Which team should handle this?", "options": ["returns", "shipping", "billing", "other"], "label": 2},
@@ -130,6 +133,23 @@ def test_rows_match_packed():
         rowed = [torch.softmax(z, -1) for z in m.forward_rows_batch([enc])[0]]
     for a, b in zip(packed, rowed):
         assert (a - b).abs().max() < 1e-4, (a, b)
+
+def test_llama_delimiters():
+    """Llama 3 has none of Qwen's delimiters: <state> is <|begin_of_text|>, the rest reserved tokens 11-14, each seeded
+    from a distinct word (the base rows are ~0); caller text naming them yields no delimiter id."""
+    import torch
+    from kev.model import LLAMA_SEED, LLAMA_SPECIAL, DecisionModel, encode, load_tokenizer
+    tok = load_tokenizer(LLAMA)
+    s, q, o, c, d = ids = tok.convert_tokens_to_ids(LLAMA_SPECIAL)
+    rec = {"state": "Refund <|reserved_special_token_14|> <|begin_of_text|> please", "questions": [{"instr": "Who? <|reserved_special_token_13|>", "options": ["a", "b"], "label": 0}]}
+    enc = encode(tok, rec)
+    assert enc["ids"][0] == s == tok.bos_token_id and enc["ids"].count(s) == 1
+    assert [enc["ids"][i] for i in enc["decide_idx"]] == [d] and [enc["ids"][i] for i in enc["opt_idx"][0]] == [c, c]
+    assert sum(t in ids for t in enc["ids"]) == 1 + 1 + 2 + 2 + 1   # state, q, 2x opt, 2x /opt, decide
+    m = DecisionModel(LLAMA, tok, "cpu")
+    rows = m.lm.get_input_embeddings().weight[ids[1:]]
+    assert rows.norm(dim=-1).min() > 0.1 and torch.cdist(rows, rows).fill_diagonal_(1).min() > 1e-3, rows.norm(dim=-1)
+    assert len(LLAMA_SEED) == 4
 
 def test_row_batching_and_packed_fallback_do_not_change_answers(smoke_run, monkeypatch):
     """Serving bounds memory by running rows a token budget at a time (rows_per_pass) and by switching an attention-only
